@@ -88,8 +88,7 @@ export async function queryTrafficWindow(
       SELECT 
         created_at, 
         visitor_id, 
-        traffic_type,
-        date_trunc('day', created_at) AS day_date
+        traffic_type
       FROM page_views
       WHERE created_at >= $1 AND created_at < $2 AND ${FILTER}
     ),
@@ -115,7 +114,7 @@ export async function queryTrafficWindow(
       UNION ALL
       SELECT 
         'daily'::text AS type,
-        day_date AS date,
+        date_trunc('day', created_at) AS date,
         COUNT(*)::bigint AS total_pv,
         COUNT(DISTINCT visitor_id)::bigint AS total_uv,
         COUNT(*) FILTER (WHERE traffic_type='ads')::bigint AS ads_pv,
@@ -126,8 +125,8 @@ export async function queryTrafficWindow(
         COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
         COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
       FROM filtered
-      GROUP BY day_date
-      ORDER BY day_date
+      GROUP BY date_trunc('day', created_at)
+      ORDER BY date_trunc('day', created_at)
     `
         : ""
     }
