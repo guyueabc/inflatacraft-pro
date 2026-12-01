@@ -19,6 +19,7 @@ function stats(row: AggregateResult, dayCount: number) {
 }
 
 export async function GET(request: NextRequest) {
+  const startTime = Date.now();
   const unauthorized = await requireAdmin();
   if (unauthorized) return unauthorized;
   try {
@@ -44,6 +45,9 @@ export async function GET(request: NextRequest) {
 
     const currentStats = stats(currentData.summary, days);
     const peak = currentData.daily.reduce((best, item) => item.pv > (best?.pv || -1) ? item : best, currentData.daily[0]);
+
+    const serverTime = Date.now() - startTime;
+    console.log(`[TrafficAPI] Server execution: ${serverTime}ms`);
 
     return NextResponse.json({
       view,
