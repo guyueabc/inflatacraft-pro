@@ -197,7 +197,8 @@ model PageView {
   @@index([country])
   @@index([trafficType, createdAt])
   @@index([sessionId, createdAt])
-  @@index([isOwner, isTest, createdAt])
+  @@index([createdAt, isOwner, isTest])
+  @@index([visitorId])
   @@map("page_views")
 }
 
