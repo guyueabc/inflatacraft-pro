@@ -99,10 +99,12 @@ export async function queryTrafficUnified(params: {
   
   const hasPrevious = previousStart && previousEnd;
   
-  // 构建统一的 CTE 查询
-  const sql = `
-    WITH 
-    -- 预过滤 current 窗口
+  // 构建 CTE 片段
+  const ctes: string[] = [];
+  const selects: string[] = [];
+
+  // CTE 1: current_filtered
+  ctes.push(`
     current_filtered AS (
       SELECT 
         created_at, 
@@ -112,20 +114,26 @@ export async function queryTrafficUnified(params: {
         EXTRACT(HOUR FROM created_at)::int AS hour_bucket
       FROM page_views
       WHERE created_at >= $1 AND created_at < $2 AND ${FILTER}
-    ),
-    ${hasPrevious ? `
-    -- 预过滤 previous 窗口
-    previous_filtered AS (
-      SELECT 
-        created_at, 
-        visitor_id, 
-        traffic_type,
-        date_trunc('day', created_at) AS day_bucket
-      FROM page_views
-      WHERE created_at >= $3 AND created_at < $4 AND ${FILTER}
-    ),
-    ` : ''}
-    -- Current summary
+    )
+  `);
+
+  // CTE 2: previous_filtered (条件)
+  if (hasPrevious) {
+    ctes.push(`
+      previous_filtered AS (
+        SELECT 
+          created_at, 
+          visitor_id, 
+          traffic_type,
+          date_trunc('day', created_at) AS day_bucket
+        FROM page_views
+        WHERE created_at >= $3 AND created_at < $4 AND ${FILTER}
+      )
+    `);
+  }
+
+  // CTE 3: current_summary
+  ctes.push(`
     current_summary AS (
       SELECT
         'current_summary'::text AS type,
@@ -142,12 +150,44 @@ export async function queryTrafficUnified(params: {
         COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
       FROM current_filtered
     )
-    ${hasPrevious ? `,
-    -- Previous summary
-    previous_summary AS (
-      SELECT
-        'previous_summary'::text AS type,
-        NULL::timestamp AS date,
+  `);
+
+  // CTE 4: previous_summary (条件)
+  if (hasPrevious) {
+    ctes.push(`
+      previous_summary AS (
+        SELECT
+          'previous_summary'::text AS type,
+          NULL::timestamp AS date,
+          NULL::int AS hour,
+          COUNT(*)::bigint AS total_pv,
+          COUNT(DISTINCT visitor_id)::bigint AS total_uv,
+          COUNT(*) FILTER (WHERE traffic_type='ads')::bigint AS ads_pv,
+          COUNT(DISTINCT visitor_id) FILTER (WHERE traffic_type='ads')::bigint AS ads_uv,
+          COUNT(*) FILTER (WHERE traffic_type='organic')::bigint AS organic_pv,
+          COUNT(DISTINCT visitor_id) FILTER (WHERE traffic_type='organic')::bigint AS organic_uv,
+          COUNT(*) FILTER (WHERE traffic_type='direct')::bigint AS direct_pv,
+          COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
+          COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
+        FROM previous_filtered
+      )
+    `);
+  }
+
+  // SELECT 1: current_summary
+  selects.push('SELECT * FROM current_summary');
+
+  // SELECT 2: previous_summary (条件)
+  if (hasPrevious) {
+    selects.push('SELECT * FROM previous_summary');
+  }
+
+  // SELECT 3: current_daily (条件)
+  if (includeDaily) {
+    selects.push(`
+      SELECT 
+        'current_daily'::text AS type,
+        day_bucket AS date,
         NULL::int AS hour,
         COUNT(*)::bigint AS total_pv,
         COUNT(DISTINCT visitor_id)::bigint AS total_uv,
@@ -158,49 +198,38 @@ export async function queryTrafficUnified(params: {
         COUNT(*) FILTER (WHERE traffic_type='direct')::bigint AS direct_pv,
         COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
         COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
-      FROM previous_filtered
-    )
-    ` : ''}
-    SELECT * FROM current_summary
-    ${hasPrevious ? 'UNION ALL SELECT * FROM previous_summary' : ''}
-    ${includeDaily ? `
-    UNION ALL
-    SELECT 
-      'current_daily'::text AS type,
-      day_bucket AS date,
-      NULL::int AS hour,
-      COUNT(*)::bigint AS total_pv,
-      COUNT(DISTINCT visitor_id)::bigint AS total_uv,
-      COUNT(*) FILTER (WHERE traffic_type='ads')::bigint AS ads_pv,
-      COUNT(DISTINCT visitor_id) FILTER (WHERE traffic_type='ads')::bigint AS ads_uv,
-      COUNT(*) FILTER (WHERE traffic_type='organic')::bigint AS organic_pv,
-      COUNT(DISTINCT visitor_id) FILTER (WHERE traffic_type='organic')::bigint AS organic_uv,
-      COUNT(*) FILTER (WHERE traffic_type='direct')::bigint AS direct_pv,
-      COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
-      COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
-    FROM current_filtered
-    GROUP BY day_bucket
-    ORDER BY day_bucket
-    ` : ''}
-    ${includeHourly ? `
-    UNION ALL
-    SELECT 
-      'hourly'::text AS type,
-      NULL::timestamp AS date,
-      hour_bucket AS hour,
-      COUNT(*)::bigint AS total_pv,
-      0::bigint AS total_uv,
-      0::bigint AS ads_pv,
-      0::bigint AS ads_uv,
-      0::bigint AS organic_pv,
-      0::bigint AS organic_uv,
-      0::bigint AS direct_pv,
-      0::bigint AS social_pv,
-      0::bigint AS referral_pv
-    FROM current_filtered
-    GROUP BY hour_bucket
-    ORDER BY hour_bucket
-    ` : ''}
+      FROM current_filtered
+      GROUP BY day_bucket
+      ORDER BY day_bucket
+    `);
+  }
+
+  // SELECT 4: hourly (条件)
+  if (includeHourly) {
+    selects.push(`
+      SELECT 
+        'hourly'::text AS type,
+        NULL::timestamp AS date,
+        hour_bucket AS hour,
+        COUNT(*)::bigint AS total_pv,
+        0::bigint AS total_uv,
+        0::bigint AS ads_pv,
+        0::bigint AS ads_uv,
+        0::bigint AS organic_pv,
+        0::bigint AS organic_uv,
+        0::bigint AS direct_pv,
+        0::bigint AS social_pv,
+        0::bigint AS referral_pv
+      FROM current_filtered
+      GROUP BY hour_bucket
+      ORDER BY hour_bucket
+    `);
+  }
+
+  // 组装完整 SQL
+  const sql = `
+    WITH ${ctes.join(',\n')}
+    ${selects.join('\n    UNION ALL\n    ')}
   `;
 
   type ResultRow = {
