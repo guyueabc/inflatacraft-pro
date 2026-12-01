@@ -200,7 +200,6 @@ export async function queryTrafficUnified(params: {
         COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
       FROM current_filtered
       GROUP BY day_bucket
-      ORDER BY day_bucket
     `);
   }
 
@@ -222,7 +221,6 @@ export async function queryTrafficUnified(params: {
         0::bigint AS referral_pv
       FROM current_filtered
       GROUP BY hour_bucket
-      ORDER BY hour_bucket
     `);
   }
 
@@ -231,6 +229,11 @@ export async function queryTrafficUnified(params: {
     WITH ${ctes.join(',\n')}
     ${selects.join('\n    UNION ALL\n    ')}
   `;
+
+  // 调试：打印生成的 SQL（阶段3优化验证）
+  if (process.env.NODE_ENV !== 'production') {
+    console.log('[queryTrafficUnified] Generated SQL:', sql.slice(0, 500));
+  }
 
   type ResultRow = {
     type: string;
