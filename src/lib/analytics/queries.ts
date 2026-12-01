@@ -76,27 +76,61 @@ function toDaily(row: DailyRow): DailyResult {
 }
 
 /**
- * 单次查询返回时间窗口的 summary + daily 数据
+ * 合并查询：一次性返回 current + previous + hourly 所有数据
+ * 
+ * 优化收益：
+ * - 减少数据库往返次数（3次 → 1次）
+ * - 共享 CTE 预过滤，避免重复扫表
+ * - 减少连接建立开销
  */
-export async function queryTrafficWindow(
-  start: Date,
-  end: Date,
-  includeDaily = true
-): Promise<{ summary: AggregateResult; daily: DailyResult[] }> {
+export async function queryTrafficUnified(params: {
+  currentStart: Date;
+  currentEnd: Date;
+  previousStart?: Date;
+  previousEnd?: Date;
+  includeDaily?: boolean;
+  includeHourly?: boolean;
+}): Promise<{
+  current: { summary: AggregateResult; daily: DailyResult[] };
+  previous: { summary: AggregateResult; daily: DailyResult[] } | null;
+  hourly: Array<{ hour: number; pv: number }> | null;
+}> {
+  const { currentStart, currentEnd, previousStart, previousEnd, includeDaily = true, includeHourly = false } = params;
+  
+  const hasPrevious = previousStart && previousEnd;
+  
+  // 构建统一的 CTE 查询
   const sql = `
-    WITH filtered AS (
+    WITH 
+    -- 预过滤 current 窗口
+    current_filtered AS (
+      SELECT 
+        created_at, 
+        visitor_id, 
+        traffic_type,
+        date_trunc('day', created_at) AS day_bucket,
+        EXTRACT(HOUR FROM created_at)::int AS hour_bucket
+      FROM page_views
+      WHERE created_at >= $1 AND created_at < $2 AND ${FILTER}
+    ),
+    ${hasPrevious ? `
+    -- 预过滤 previous 窗口
+    previous_filtered AS (
       SELECT 
         created_at, 
         visitor_id, 
         traffic_type,
         date_trunc('day', created_at) AS day_bucket
       FROM page_views
-      WHERE created_at >= $1 AND created_at < $2 AND ${FILTER}
+      WHERE created_at >= $3 AND created_at < $4 AND ${FILTER}
     ),
-    summary AS (
+    ` : ''}
+    -- Current summary
+    current_summary AS (
       SELECT
-        'summary'::text AS type,
+        'current_summary'::text AS type,
         NULL::timestamp AS date,
+        NULL::int AS hour,
         COUNT(*)::bigint AS total_pv,
         COUNT(DISTINCT visitor_id)::bigint AS total_uv,
         COUNT(*) FILTER (WHERE traffic_type='ads')::bigint AS ads_pv,
@@ -106,16 +140,15 @@ export async function queryTrafficWindow(
         COUNT(*) FILTER (WHERE traffic_type='direct')::bigint AS direct_pv,
         COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
         COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
-      FROM filtered
+      FROM current_filtered
     )
-    SELECT * FROM summary
-    ${
-      includeDaily
-        ? `
-      UNION ALL
-      SELECT 
-        'daily'::text AS type,
-        day_bucket AS date,
+    ${hasPrevious ? `,
+    -- Previous summary
+    previous_summary AS (
+      SELECT
+        'previous_summary'::text AS type,
+        NULL::timestamp AS date,
+        NULL::int AS hour,
         COUNT(*)::bigint AS total_pv,
         COUNT(DISTINCT visitor_id)::bigint AS total_uv,
         COUNT(*) FILTER (WHERE traffic_type='ads')::bigint AS ads_pv,
@@ -125,51 +158,122 @@ export async function queryTrafficWindow(
         COUNT(*) FILTER (WHERE traffic_type='direct')::bigint AS direct_pv,
         COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
         COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
-      FROM filtered
-      GROUP BY 2
-      ORDER BY 2
-    `
-        : ""
-    }
+      FROM previous_filtered
+    )
+    ` : ''}
+    SELECT * FROM current_summary
+    ${hasPrevious ? 'UNION ALL SELECT * FROM previous_summary' : ''}
+    ${includeDaily ? `
+    UNION ALL
+    SELECT 
+      'current_daily'::text AS type,
+      day_bucket AS date,
+      NULL::int AS hour,
+      COUNT(*)::bigint AS total_pv,
+      COUNT(DISTINCT visitor_id)::bigint AS total_uv,
+      COUNT(*) FILTER (WHERE traffic_type='ads')::bigint AS ads_pv,
+      COUNT(DISTINCT visitor_id) FILTER (WHERE traffic_type='ads')::bigint AS ads_uv,
+      COUNT(*) FILTER (WHERE traffic_type='organic')::bigint AS organic_pv,
+      COUNT(DISTINCT visitor_id) FILTER (WHERE traffic_type='organic')::bigint AS organic_uv,
+      COUNT(*) FILTER (WHERE traffic_type='direct')::bigint AS direct_pv,
+      COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
+      COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
+    FROM current_filtered
+    GROUP BY day_bucket
+    ORDER BY day_bucket
+    ` : ''}
+    ${includeHourly ? `
+    UNION ALL
+    SELECT 
+      'hourly'::text AS type,
+      NULL::timestamp AS date,
+      hour_bucket AS hour,
+      COUNT(*)::bigint AS total_pv,
+      0::bigint AS total_uv,
+      0::bigint AS ads_pv,
+      0::bigint AS ads_uv,
+      0::bigint AS organic_pv,
+      0::bigint AS organic_uv,
+      0::bigint AS direct_pv,
+      0::bigint AS social_pv,
+      0::bigint AS referral_pv
+    FROM current_filtered
+    GROUP BY hour_bucket
+    ORDER BY hour_bucket
+    ` : ''}
   `;
 
   type ResultRow = {
     type: string;
     date: Date | null;
+    hour: number | null;
   } & SummaryRow;
 
-  const rows = await prisma.$queryRawUnsafe<ResultRow[]>(sql, start, end);
+  const params_array = hasPrevious 
+    ? [currentStart, currentEnd, previousStart, previousEnd]
+    : [currentStart, currentEnd];
 
-  const summaryRow = rows.find((r) => r.type === "summary");
-  const dailyRows = rows.filter((r) => r.type === "daily");
+  const rows = await prisma.$queryRawUnsafe<ResultRow[]>(sql, ...params_array);
+
+  const currentSummaryRow = rows.find((r) => r.type === "current_summary");
+  const previousSummaryRow = rows.find((r) => r.type === "previous_summary");
+  const currentDailyRows = rows.filter((r) => r.type === "current_daily");
+  const hourlyRows = rows.filter((r) => r.type === "hourly");
+
+  const emptyAggregate: AggregateResult = {
+    totalPV: 0,
+    totalUV: 0,
+    adsPV: 0,
+    adsUV: 0,
+    organicPV: 0,
+    organicUV: 0,
+    directPV: 0,
+    socialPV: 0,
+    referralPV: 0,
+  };
 
   return {
-    summary: summaryRow ? toAggregate(summaryRow) : {
-      totalPV: 0,
-      totalUV: 0,
-      adsPV: 0,
-      adsUV: 0,
-      organicPV: 0,
-      organicUV: 0,
-      directPV: 0,
-      socialPV: 0,
-      referralPV: 0,
+    current: {
+      summary: currentSummaryRow ? toAggregate(currentSummaryRow) : emptyAggregate,
+      daily: currentDailyRows.map((r) => toDaily(r as DailyRow)),
     },
-    daily: dailyRows.map((r) => toDaily(r as DailyRow)),
+    previous: hasPrevious && previousSummaryRow
+      ? {
+          summary: toAggregate(previousSummaryRow),
+          daily: [],
+        }
+      : null,
+    hourly: hourlyRows.length > 0
+      ? hourlyRows.map((r) => ({ hour: r.hour!, pv: Number(r.total_pv) }))
+      : null,
   };
 }
 
 /**
- * 单独查询 hourly 数据（仅 day 视图使用）
+ * 单次查询返回时间窗口的 summary + daily 数据（向后兼容，内部使用 queryTrafficUnified）
+ */
+export async function queryTrafficWindow(
+  start: Date,
+  end: Date,
+  includeDaily = true
+): Promise<{ summary: AggregateResult; daily: DailyResult[] }> {
+  const result = await queryTrafficUnified({
+    currentStart: start,
+    currentEnd: end,
+    includeDaily,
+  });
+  return result.current;
+}
+
+/**
+ * 单独查询 hourly 数据（向后兼容，建议使用 queryTrafficUnified）
  */
 export async function queryHourly(start: Date, end: Date): Promise<Array<{ hour: number; pv: number }>> {
-  const rows = await prisma.$queryRawUnsafe<HourlyRow[]>(
-    `SELECT EXTRACT(HOUR FROM created_at)::int AS hour, COUNT(*)::bigint AS pv 
-     FROM page_views
-     WHERE created_at >= $1 AND created_at < $2 AND ${FILTER}
-     GROUP BY 1 ORDER BY 1`,
-    start,
-    end
-  );
-  return rows.map((r) => ({ hour: r.hour, pv: Number(r.pv) }));
+  const result = await queryTrafficUnified({
+    currentStart: start,
+    currentEnd: end,
+    includeDaily: false,
+    includeHourly: true,
+  });
+  return result.hourly || [];
 }

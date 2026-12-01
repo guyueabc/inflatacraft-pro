@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin } from "@/lib/admin-auth";
 import { addUtcDays, resolveTrafficWindow } from "@/lib/analytics/date-range";
-import { queryTrafficWindow, queryHourly, type AggregateResult } from "@/lib/analytics/queries";
+import { queryTrafficUnified, type AggregateResult } from "@/lib/analytics/queries";
 
 function stats(row: AggregateResult, dayCount: number) {
   return {
@@ -34,17 +34,24 @@ export async function GET(request: NextRequest) {
     const { view, start, end, days } = resolved;
 
     const compare = params.get("compare") === "true";
-    const previousStart = addUtcDays(start, -days);
+    const previousStart = compare ? addUtcDays(start, -days) : undefined;
+    const previousEnd = compare ? start : undefined;
 
-    // 优化：单次查询返回 current window 的 summary + daily
-    const [currentData, previousData, hourly] = await Promise.all([
-      queryTrafficWindow(start, end, true),
-      compare ? queryTrafficWindow(previousStart, start, false) : null,
-      view === "day" ? queryHourly(start, end) : null,
-    ]);
+    // 优化：单次统一查询返回 current + previous + hourly
+    const data = await queryTrafficUnified({
+      currentStart: start,
+      currentEnd: end,
+      previousStart,
+      previousEnd,
+      includeDaily: true,
+      includeHourly: view === "day",
+    });
 
-    const currentStats = stats(currentData.summary, days);
-    const peak = currentData.daily.reduce((best, item) => item.pv > (best?.pv || -1) ? item : best, currentData.daily[0]);
+    const currentStats = stats(data.current.summary, days);
+    const peak = data.current.daily.reduce(
+      (best, item) => (item.pv > (best?.pv || -1) ? item : best),
+      data.current.daily[0]
+    );
 
     const serverTime = Date.now() - startTime;
     console.log(`[TrafficAPI] Server execution: ${serverTime}ms`);
@@ -67,16 +74,16 @@ export async function GET(request: NextRequest) {
               referralPV: currentStats.referralPV,
             }
           : { ...currentStats, peakPV: peak?.pv || 0, peakDate: peak?.date || "" },
-      daily: currentData.daily,
-      hourly,
-      compare: previousData
+      daily: data.current.daily,
+      hourly: data.hourly,
+      compare: data.previous
         ? {
-            previous: stats(previousData.summary, days),
-            pvGrowth: previousData.summary.totalPV
-              ? (((currentData.summary.totalPV - previousData.summary.totalPV) / previousData.summary.totalPV) * 100).toFixed(1)
+            previous: stats(data.previous.summary, days),
+            pvGrowth: data.previous.summary.totalPV
+              ? (((data.current.summary.totalPV - data.previous.summary.totalPV) / data.previous.summary.totalPV) * 100).toFixed(1)
               : null,
-            uvGrowth: previousData.summary.totalUV
-              ? (((currentData.summary.totalUV - previousData.summary.totalUV) / previousData.summary.totalUV) * 100).toFixed(1)
+            uvGrowth: data.previous.summary.totalUV
+              ? (((data.current.summary.totalUV - data.previous.summary.totalUV) / data.previous.summary.totalUV) * 100).toFixed(1)
               : null,
           }
         : null,
