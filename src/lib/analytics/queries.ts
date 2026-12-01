@@ -126,8 +126,8 @@ export async function queryTrafficWindow(
         COUNT(*) FILTER (WHERE traffic_type='social')::bigint AS social_pv,
         COUNT(*) FILTER (WHERE traffic_type='referral')::bigint AS referral_pv
       FROM filtered
-      GROUP BY day_bucket
-      ORDER BY day_bucket
+      GROUP BY 2
+      ORDER BY 2
     `
         : ""
     }
